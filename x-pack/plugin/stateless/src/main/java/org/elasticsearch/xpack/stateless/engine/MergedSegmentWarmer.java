@@ -7,6 +7,8 @@
 
 package org.elasticsearch.xpack.stateless.engine;
 
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.MergePolicy;
@@ -23,6 +25,7 @@ import java.io.IOException;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 
 import static org.elasticsearch.core.Strings.format;
 
@@ -42,6 +45,8 @@ import static org.elasticsearch.core.Strings.format;
 /// completed, and closing the engine waits for it. The listener is told whether the merge is aborted, to stop early if it can. A merge
 /// that is already aborted when its segment is warmed is not passed to the listener.
 public class MergedSegmentWarmer implements IndexWriter.IndexReaderWarmer {
+
+    private static final Logger logger = LogManager.getLogger(MergedSegmentWarmer.class);
 
     private final ShardId shardId;
     private final MergedSegmentListener listener;
@@ -95,11 +100,19 @@ public class MergedSegmentWarmer implements IndexWriter.IndexReaderWarmer {
         if (merge.isAborted()) {
             return;
         }
+        final long startNS = System.nanoTime();
         try {
             final var future = new PlainActionFuture<Void>();
             listener.onNewSegmentMerged(segment, merge::isAborted, future);
             // TODO: bound the wait with a timeout
             future.get();
+            // [merge-diag] this wait holds the merge thread and its slot in the merge thread pool
+            logger.info(
+                "[merge-diag] merged-segment-warm-done shard=[{}] segment=[{}] waitMs=[{}]",
+                shardId,
+                segmentName,
+                TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNS)
+            );
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             // the listener may still be pending, so the segment must not be committed as if it was completed

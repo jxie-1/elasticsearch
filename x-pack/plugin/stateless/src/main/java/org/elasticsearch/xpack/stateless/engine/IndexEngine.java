@@ -1115,6 +1115,13 @@ public class IndexEngine extends InternalEngine {
         // A merge can occupy a lot of disk space that can't be reused until it has been pushed into the object store, so it
         // can be worth refreshing immediately to allow that space to be reclaimed faster.
         if (merge.getTotalBytesSize() >= indexEngineDynamicSettings.mergeForceRefreshSizeBytes()) {
+            logger.info(
+                "[merge-diag] forcing refresh after large merge shard=[{}] mergeId=[{}] inputBytes=[{}] forceRefreshSizeBytes=[{}]",
+                shardId,
+                merge.getId(),
+                merge.getTotalBytesSize(),
+                indexEngineDynamicSettings.mergeForceRefreshSizeBytes()
+            );
             try {
                 maybeRefresh("large merge", ActionListener.noop());
             } catch (AlreadyClosedException e) {

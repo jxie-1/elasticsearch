@@ -722,7 +722,24 @@ public class SharedBlobCacheWarmingService {
         MergePolicy.OneMerge merge,
         Function<String, BlobLocation> blobLocationResolver
     ) {
-        warmCacheMerge(mergeId, shardId, store, merge.segments, blobLocationResolver, merge::isAborted, ActionListener.noop());
+        // [merge-diag] the warming is asynchronous, so log when it completes to see how it compares with the merge it precedes
+        final long startNS = System.nanoTime();
+        final ActionListener<Void> completionLogger = ActionListener.wrap(
+            ignored -> logger.info(
+                "[merge-diag] merge-warming-done shard=[{}] mergeId=[{}] tookMs=[{}] outcome=[completed]",
+                shardId,
+                mergeId,
+                TimeValue.nsecToMSec(System.nanoTime() - startNS)
+            ),
+            e -> logger.info(
+                "[merge-diag] merge-warming-done shard=[{}] mergeId=[{}] tookMs=[{}] outcome=[failed: {}]",
+                shardId,
+                mergeId,
+                TimeValue.nsecToMSec(System.nanoTime() - startNS),
+                e.toString()
+            )
+        );
+        warmCacheMerge(mergeId, shardId, store, merge.segments, blobLocationResolver, merge::isAborted, completionLogger);
     }
 
     protected void warmCacheMerge(
@@ -776,6 +793,15 @@ public class SharedBlobCacheWarmingService {
                         fileLocations.put(fileToWarm, location);
                     }
                 }
+                logger.info(
+                    "[merge-diag] merge-warming-start shard=[{}] mergeId=[{}] segments=[{}] files=[{}] uploadedFiles=[{}] uploadedBytes=[{}]",
+                    shardId,
+                    mergeId,
+                    segmentsToMerge.size(),
+                    filesToWarm.size(),
+                    fileLocations.size(),
+                    fileLocations.values().stream().mapToLong(BlobLocation::fileLength).sum()
+                );
                 success = true;
                 try (
                     var warmer = new MergeWarmer(

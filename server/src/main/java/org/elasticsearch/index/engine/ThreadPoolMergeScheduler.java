@@ -24,6 +24,7 @@ import org.elasticsearch.common.logging.Loggers;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Strings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
@@ -260,6 +261,7 @@ public class ThreadPoolMergeScheduler extends MergeScheduler implements Elastics
             // note that estimating the size of the merge might open a searcher
             final var mergeTask = newMergeTask(pendingMerge.source(), pendingMerge.merge(), pendingMerge.trigger());
             if (tragedy == null) {
+                logMergeQueued(mergeTask, pendingMerge.trigger());
                 mergeMetrics.incrementQueuedMergeBytes(mergeTask.getOnGoingMerge(), mergeTask.getMergeMemoryEstimateBytes());
                 mergeQueued(mergeTask.onGoingMerge);
 
@@ -277,6 +279,40 @@ public class ThreadPoolMergeScheduler extends MergeScheduler implements Elastics
             }
             checkMergeTaskThrottling();
         }
+    }
+
+    // [merge-diag] Diagnostics for merge benchmarking, see the "[merge-diag]" log lines. They report the state of the node-wide merge
+    // executor
+    // next to each event so that capacity limits, queueing, backlogging and disk budget stalls can be told apart.
+    private String diagState() {
+        final var executor = threadPoolMergeExecutorService;
+        return Strings.format(
+            "nodeRunning=%d/%d nodeQueued=%d diskBudgetBytes=%d blockedOnDisk=%s shardRunning=%d shardBacklogged=%d shardActive=%d",
+            executor.getRunningMergeTasks().size(),
+            executor.getMaxConcurrentMerges(),
+            executor.getMergeTasksQueueLength(),
+            executor.getDiskSpaceAvailableForNewMergeTasks(),
+            executor.isMergingBlockedDueToInsufficientDiskSpace(),
+            runningMergeTasks.size(),
+            backloggedMergeTasks.size(),
+            submittedMergeTaskCount.get() - doneMergeTaskCount.get()
+        );
+    }
+
+    private void logMergeQueued(MergeTask task, MergeTrigger trigger) {
+        final var merge = task.getOnGoingMerge().getMerge();
+        logger.info(
+            "[merge-diag] queued task=[{}] mergeId=[{}] trigger=[{}] segments=[{}] inputBytes=[{}] estMergedBytes=[{}] "
+                + "estMemoryBytes=[{}] {}",
+            task,
+            task.getOnGoingMerge().getId(),
+            trigger,
+            segmentCount(merge),
+            task.getOnGoingMerge().getTotalBytesSize(),
+            merge.estimatedMergeBytes,
+            task.getMergeMemoryEstimateBytes(),
+            diagState()
+        );
     }
 
     // package-private for tests
@@ -330,8 +366,10 @@ public class ThreadPoolMergeScheduler extends MergeScheduler implements Elastics
         assert mergeTask.hasStartedRunning() == false;
         if (closed || tragedy != null) {
             // do not run or backlog tasks when closing the merge scheduler, instead abort them
+            logger.info("[merge-diag] abort-scheduled task=[{}] reason=[{}] {}", mergeTask, closed ? "closed" : "tragedy", diagState());
             return Schedule.ABORT;
         } else if (shouldSkipMerge()) {
+            logger.info("[merge-diag] abort-scheduled task=[{}] reason=[skip-merge] {}", mergeTask, diagState());
             if (verbose()) {
                 message(String.format(Locale.ROOT, "skipping merge task %s", mergeTask));
             }
@@ -342,6 +380,7 @@ public class ThreadPoolMergeScheduler extends MergeScheduler implements Elastics
             return Schedule.RUN;
         } else {
             backloggedMergeTasks.add(mergeTask);
+            mergeTask.onBacklogged();
             return Schedule.BACKLOG;
         }
     }
@@ -548,6 +587,9 @@ public class ThreadPoolMergeScheduler extends MergeScheduler implements Elastics
     class MergeTask implements Runnable {
         private final String name;
         private final AtomicLong mergeStartTimeNS;
+        // [merge-diag] when the task was created, and when it was first held back by its shard's merge thread limit (0 if never)
+        private final long enqueuedTimeNS = System.nanoTime();
+        private volatile long backloggedSinceNS = 0L;
         private final MergeSource mergeSource;
         private final OnGoingMerge onGoingMerge;
         private final MergeRateLimiter rateLimiter;
@@ -575,6 +617,20 @@ public class ThreadPoolMergeScheduler extends MergeScheduler implements Elastics
 
         Schedule schedule() {
             return ThreadPoolMergeScheduler.this.schedule(this);
+        }
+
+        void onBacklogged() {
+            if (backloggedSinceNS == 0L) {
+                backloggedSinceNS = System.nanoTime();
+                logger.info(
+                    "[merge-diag] backlogged task=[{}] mergeId=[{}] queueWaitMs=[{}] maxThreadCount=[{}] {}",
+                    this,
+                    onGoingMerge.getId(),
+                    nsToMs(backloggedSinceNS - enqueuedTimeNS),
+                    getMaxThreadCount(),
+                    diagState()
+                );
+            }
         }
 
         public boolean supportsIOThrottling() {
@@ -611,11 +667,22 @@ public class ThreadPoolMergeScheduler extends MergeScheduler implements Elastics
                 : "runNowOrBacklog must be invoked before actually running the merge task";
             boolean success = false;
             try {
+                final long beforeMergeStartNS = System.nanoTime();
                 beforeMerge(onGoingMerge);
+                final long beforeMergeNS = System.nanoTime() - beforeMergeStartNS;
                 try {
                     if (mergeStartTimeNS.compareAndSet(0L, System.nanoTime()) == false) {
                         throw new IllegalStateException("The merge task is already started or aborted");
                     }
+                    logger.info(
+                        "[merge-diag] started task=[{}] mergeId=[{}] queueWaitMs=[{}] backlogWaitMs=[{}] beforeMergeMs=[{}] {}",
+                        this,
+                        onGoingMerge.getId(),
+                        nsToMs(mergeStartTimeNS.get() - enqueuedTimeNS),
+                        backloggedSinceNS == 0L ? 0L : nsToMs(mergeStartTimeNS.get() - backloggedSinceNS),
+                        nsToMs(beforeMergeNS),
+                        diagState()
+                    );
                     mergeTracking.mergeStarted(onGoingMerge);
                     mergeMetrics.moveQueuedMergeBytesToRunning(onGoingMerge, mergeMemoryEstimateBytes);
                     if (verbose()) {
@@ -643,10 +710,24 @@ public class ThreadPoolMergeScheduler extends MergeScheduler implements Elastics
                         }
                     } finally {
                         long tookMS = TimeValue.nsecToMSec(System.nanoTime() - mergeStartTimeNS.get());
+                        long newSegmentSize = -1L;
                         if (success) {
-                            long newSegmentSize = getNewSegmentSize(onGoingMerge.getMerge());
+                            newSegmentSize = getNewSegmentSize(onGoingMerge.getMerge());
                             mergeMetrics.markMergeMetrics(onGoingMerge.getMerge(), newSegmentSize, tookMS);
                         }
+                        logger.info(
+                            "[merge-diag] finished task=[{}] mergeId=[{}] outcome=[{}] runMs=[{}] totalMs=[{}] segments=[{}] "
+                                + "inputBytes=[{}] mergedBytes=[{}] {}",
+                            this,
+                            onGoingMerge.getId(),
+                            success ? "completed" : (onGoingMerge.getMerge().isAborted() ? "aborted" : "failed"),
+                            tookMS,
+                            nsToMs(System.nanoTime() - enqueuedTimeNS),
+                            segmentCount(onGoingMerge.getMerge()),
+                            onGoingMerge.getTotalBytesSize(),
+                            newSegmentSize,
+                            diagState()
+                        );
                         mergeTracking.mergeFinished(onGoingMerge.getMerge(), onGoingMerge, tookMS);
                     }
                 } finally {
@@ -681,6 +762,13 @@ public class ThreadPoolMergeScheduler extends MergeScheduler implements Elastics
             assert hasStartedRunning() == false;
             assert ThreadPoolMergeScheduler.this.runningMergeTasks.containsKey(onGoingMerge.getMerge()) == false
                 : "cannot abort a merge task that's already running";
+            logger.info(
+                "[merge-diag] aborted-before-start task=[{}] mergeId=[{}] queueWaitMs=[{}] {}",
+                this,
+                onGoingMerge.getId(),
+                nsToMs(System.nanoTime() - enqueuedTimeNS),
+                diagState()
+            );
             if (verbose()) {
                 message(String.format(Locale.ROOT, "merge task %s aborted", this));
             }
@@ -803,6 +891,15 @@ public class ThreadPoolMergeScheduler extends MergeScheduler implements Elastics
     // exposed for tests
     Map<MergePolicy.OneMerge, MergeTask> getRunningMergeTasks() {
         return runningMergeTasks;
+    }
+
+    // [merge-diag] must not throw: diagnostics should never fail a merge (some tests use merges without segments)
+    private static int segmentCount(MergePolicy.OneMerge merge) {
+        return merge.segments == null ? -1 : merge.segments.size();
+    }
+
+    private static long nsToMs(long ns) {
+        return TimeUnit.NANOSECONDS.toMillis(ns);
     }
 
     private static double nsToSec(long ns) {
