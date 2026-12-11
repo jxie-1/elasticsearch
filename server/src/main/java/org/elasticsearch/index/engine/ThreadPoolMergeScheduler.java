@@ -303,7 +303,7 @@ public class ThreadPoolMergeScheduler extends MergeScheduler implements Elastics
         final var merge = task.getOnGoingMerge().getMerge();
         logger.info(
             "[merge-diag] queued task=[{}] mergeId=[{}] trigger=[{}] segments=[{}] inputBytes=[{}] estMergedBytes=[{}] "
-                + "estMemoryBytes=[{}] {}",
+                + "estMemoryBytes=[{}] deleteRatio=[{}] maxSegmentDeleteRatio=[{}] {}",
             task,
             task.getOnGoingMerge().getId(),
             trigger,
@@ -311,6 +311,8 @@ public class ThreadPoolMergeScheduler extends MergeScheduler implements Elastics
             task.getOnGoingMerge().getTotalBytesSize(),
             merge.estimatedMergeBytes,
             task.getMergeMemoryEstimateBytes(),
+            deleteRatio(merge, false),
+            deleteRatio(merge, true),
             diagState()
         );
     }
@@ -896,6 +898,30 @@ public class ThreadPoolMergeScheduler extends MergeScheduler implements Elastics
     // [merge-diag] must not throw: diagnostics should never fail a merge (some tests use merges without segments)
     private static int segmentCount(MergePolicy.OneMerge merge) {
         return merge.segments == null ? -1 : merge.segments.size();
+    }
+
+    /**
+     * Fraction of deleted (hard and soft) docs over all docs in the merge's input segments, or for the segment with the highest ratio if
+     * {@code maxOverSegments} is set. Lets the logs show whether a merge was proposed to reclaim deletes, e.g. after a reshard split.
+     */
+    private static String deleteRatio(MergePolicy.OneMerge merge, boolean maxOverSegments) {
+        if (merge.segments == null) {
+            return "n/a";
+        }
+        long deleted = 0;
+        long total = 0;
+        double max = 0;
+        for (var segment : merge.segments) {
+            final int segmentDeleted = segment.getDelCount() + segment.getSoftDelCount();
+            final int segmentDocs = segment.info.maxDoc();
+            deleted += segmentDeleted;
+            total += segmentDocs;
+            if (segmentDocs > 0) {
+                max = Math.max(max, segmentDeleted / (double) segmentDocs);
+            }
+        }
+        final double ratio = maxOverSegments ? max : (total == 0 ? 0 : deleted / (double) total);
+        return Strings.format("%.2f", ratio);
     }
 
     private static long nsToMs(long ns) {
