@@ -193,6 +193,7 @@ import org.elasticsearch.xpack.stateless.commits.StatelessCommitCleaner;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitService;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
 import org.elasticsearch.xpack.stateless.commits.UploadQueueControllerService;
+import org.elasticsearch.xpack.stateless.engine.DeleteDrivenMergePolicy;
 import org.elasticsearch.xpack.stateless.engine.HollowCommitMetadata;
 import org.elasticsearch.xpack.stateless.engine.HollowIndexEngine;
 import org.elasticsearch.xpack.stateless.engine.HollowShardsMetrics;
@@ -1898,7 +1899,8 @@ public class StatelessPlugin extends Plugin
     }
 
     protected org.apache.lucene.index.MergePolicy getMergePolicy(EngineConfig engineConfig) {
-        return engineConfig.getMergePolicy();
+        // POC: also merge segments with many deleted docs (e.g. after a split), which the base policy does not do
+        return new DeleteDrivenMergePolicy(engineConfig.getMergePolicy());
     }
 
     @Override
