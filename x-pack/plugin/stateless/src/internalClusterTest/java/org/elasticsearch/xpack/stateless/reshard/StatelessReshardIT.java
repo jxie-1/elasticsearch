@@ -107,6 +107,7 @@ import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.MergePolicyConfig;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.IndexShardRelocatedException;
@@ -2306,6 +2307,44 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
             assertNoFailures(searchResponse);
             assertThat(searchResponse.getHits().getTotalHits().value(), equalTo((long) NUM_DOCS));
         });
+    }
+
+    /**
+     * After a split each shard masks the documents it no longer owns with deletes spread across all the segments it inherited. The
+     * time-based merge policy has no delete-driven trigger and only merges once merge_factor segments accumulate, so it would leave those
+     * deletes in place. Moving a split shard to DONE must therefore wait until the deletes were merged away.
+     */
+    public void testSplitDeletesAreMergedAwayBeforeDone() throws Exception {
+        startMasterAndIndexNode();
+        startSearchNode();
+        ensureStableCluster(2);
+
+        final String indexName = randomIdentifier();
+        createIndex(
+            indexName,
+            indexSettings(1, 1).put(IndexSettings.INDEX_REFRESH_INTERVAL_SETTING.getKey(), TimeValue.MINUS_ONE)
+                .put(MergePolicyConfig.INDEX_MERGE_POLICY_TYPE_SETTING.getKey(), "time_based")
+                .build()
+        );
+        ensureGreen(indexName);
+
+        // several refreshes, so the shard has several segments, as a real shard does when it is split
+        final int batches = 5;
+        final int docsPerBatch = 100;
+        for (int i = 0; i < batches; i++) {
+            indexDocs(indexName, docsPerBatch);
+            refresh(indexName);
+        }
+        final int totalDocs = batches * docsPerBatch;
+
+        client().execute(TransportReshardAction.TYPE, new ReshardIndexRequest(indexName)).actionGet(SAFE_AWAIT_TIMEOUT);
+        waitForReshardCompletion(indexName);
+
+        // the unowned documents are hard-deleted on both the source and the target shard, and DONE is reported only after they are gone
+        refresh(indexName);
+        final IndicesStatsResponse stats = indicesAdmin().prepareStats(indexName).get();
+        assertEquals("deleted docs should have been merged away", 0L, stats.getPrimaries().getDocs().getDeleted());
+        assertEquals(totalDocs, stats.getPrimaries().getDocs().getCount());
     }
 
     public void testReshardWithConcurrentIndexClose() throws Exception {

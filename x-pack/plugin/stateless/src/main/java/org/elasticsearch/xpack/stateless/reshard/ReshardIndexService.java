@@ -10,6 +10,8 @@ package org.elasticsearch.xpack.stateless.reshard;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.ActionRunnable;
+import org.elasticsearch.action.admin.indices.forcemerge.ForceMergeRequest;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ClusterStateTaskListener;
 import org.elasticsearch.cluster.ProjectState;
@@ -50,6 +52,7 @@ import org.elasticsearch.index.shard.ShardNotFoundException;
 import org.elasticsearch.index.shard.ShardSplittingQuery;
 import org.elasticsearch.indices.IndexClosedException;
 import org.elasticsearch.indices.IndicesService;
+import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.engine.HollowEngineException;
 import org.elasticsearch.xpack.stateless.engine.HollowIndexEngine;
 import org.elasticsearch.xpack.stateless.engine.IndexEngine;
@@ -420,6 +423,34 @@ public class ReshardIndexService {
             });
             return null;
         })), false, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+    }
+
+    /**
+     * Rewrites the segments of {@code indexShard} that still contain deleted documents, so that the documents removed by
+     * {@link #deleteUnownedDocuments(IndexShard, ActionListener)} stop occupying space. Deleting unowned documents only masks them in the
+     * cloned segments, and a time-based merge policy has no delete-ratio trigger that would reclaim them in a timely manner.
+     * <p>
+     * The merges are queued with the shard's other merges, but unlike them they are not aborted when a relocation starts. They are
+     * lost if the shard closes, so the caller must repeat this step on the shard's next copy. It runs on the force merge thread pool,
+     * which also limits how many of these merges one node runs at a time.
+     */
+    public void expungeDeletedDocuments(IndexShard indexShard, ActionListener<Void> listener) {
+        final var shardId = indexShard.shardId();
+        logger.debug("expunging deleted documents from shard {}", shardId);
+        indexShard.ensureMutable(
+            listener.delegateFailureAndWrap(
+                (l, ignored) -> indexShard.getThreadPool()
+                    .executor(ThreadPool.Names.FORCE_MERGE)
+                    .execute(
+                        ActionRunnable.run(
+                            l,
+                            () -> indexShard.forceMerge(new ForceMergeRequest(shardId.getIndexName()).onlyExpungeDeletes(true))
+                        )
+                    )
+            ),
+            false,
+            EsExecutors.DIRECT_EXECUTOR_SERVICE
+        );
     }
 
     private void onlyReshardIndex(

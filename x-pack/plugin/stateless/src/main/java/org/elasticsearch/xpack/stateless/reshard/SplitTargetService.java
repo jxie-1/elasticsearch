@@ -391,7 +391,10 @@ public class SplitTargetService {
                     reshardIndexService.notifySplitCompletion(shard);
                     deleteUnownedData(new StateAdvancingListener<>(new State.UnownedDataDeleted()));
                 }
-                case State.UnownedDataDeleted unownedDataDeleted -> {
+                case State.UnownedDataDeleted ignored -> {
+                    expungeDeletedDocuments(new StateAdvancingListener<>(new State.DeletedDocumentsExpunged()));
+                }
+                case State.DeletedDocumentsExpunged ignored -> {
                     changeStateToDone(new StateAdvancingListener<>(new State.Done()));
                 }
                 case State.Done ignored -> {
@@ -543,7 +546,8 @@ public class SplitTargetService {
                 put(State.Split.class, Set.of(State.SearchShardsOnline.class));
                 put(State.SplitApplied.class, Set.of(State.Split.class, State.RecoveringInSplit.class));
                 put(State.UnownedDataDeleted.class, Set.of(State.SplitApplied.class));
-                put(State.Done.class, Set.of(State.UnownedDataDeleted.class));
+                put(State.DeletedDocumentsExpunged.class, Set.of(State.UnownedDataDeleted.class));
+                put(State.Done.class, Set.of(State.DeletedDocumentsExpunged.class));
 
                 put(State.RecoveringInHandoff.class, Set.of(State.RecoveringInHandoff.class));
                 put(State.RecoveringInSplit.class, Set.of(State.RecoveringInSplit.class));
@@ -559,6 +563,7 @@ public class SplitTargetService {
                         State.Split.class,
                         State.SplitApplied.class,
                         State.UnownedDataDeleted.class,
+                        State.DeletedDocumentsExpunged.class,
                         State.RecoveringInSplit.class
                     )
                 );
@@ -570,7 +575,8 @@ public class SplitTargetService {
         /// E.g. we always transition SearchShardsOnline -> Split.
         sealed interface State permits State.Clone, State.ReadyForSplit, State.WaitingForHandoff, State.HandoffReceived,
             State.StartSplitRpcComplete, State.Handoff, State.SearchShardsOnline, State.Split, State.SplitApplied, State.UnownedDataDeleted,
-            State.Done, State.RecoveringInHandoff, State.RecoveringInSplit, State.StartSplitFailed, State.FailedInRecovery, State.Failed {
+            State.DeletedDocumentsExpunged, State.Done, State.RecoveringInHandoff, State.RecoveringInSplit, State.StartSplitFailed,
+            State.FailedInRecovery, State.Failed {
             // Corresponds to CLONE state of a target shard.
             record Clone(StartSplitRetryState retryState, ActionListener<Void> recoveryListener) implements State {
                 @Override
@@ -640,6 +646,9 @@ public class SplitTargetService {
             record SplitApplied() implements State {}
 
             record UnownedDataDeleted() implements State {}
+
+            // Segments that still held the deleted unowned documents were rewritten, so the documents no longer take up space.
+            record DeletedDocumentsExpunged() implements State {}
 
             // Corresponds to DONE state of a target shard.
             record Done() implements State {}
@@ -964,6 +973,11 @@ public class SplitTargetService {
         private void deleteUnownedData(ActionListener<Void> listener) {
             var deleteUnowned = new DeleteUnowned(clusterService, reshardIndexService, shard, cancelled, listener);
             deleteUnowned.run();
+        }
+
+        private void expungeDeletedDocuments(ActionListener<Void> listener) {
+            var expungeDeletes = new ExpungeDeletes(clusterService, reshardIndexService, shard, cancelled, listener);
+            expungeDeletes.run();
         }
 
         private void changeStateToDone(ActionListener<Void> listener) {
@@ -1372,6 +1386,63 @@ public class SplitTargetService {
             // Work on this action's own shard instance. If the shard has been closed and replaced (e.g. by a restore over the index) the
             // shard with the same id must not be touched, and this fails because the shard is closed.
             reshardIndexService.deleteUnownedDocuments(shard, listener);
+        }
+
+        @Override
+        public boolean shouldRetry(Exception e) {
+            if (cancelled.get()) {
+                return false;
+            }
+
+            // No reason to retry if the shard/engine is closed.
+            return switch (e) {
+                case AlreadyClosedException ignored -> false;
+                case IndexShardClosedException ignored -> false;
+                default -> true;
+            };
+        }
+    }
+
+    /// Rewrites the segments that still hold the deleted unowned documents before the shard moves to DONE.
+    ///
+    /// This is a separate step from [DeleteUnowned] because the merges can run for a long time and are lost if the shard closes.
+    /// If the shard relocates in the meantime, the state machine restarts on the new node from the SPLIT state and repeats both steps.
+    /// The retry policy matches [DeleteUnowned], for the same reason: a relocation can fail the merge in ways we cannot enumerate,
+    /// and we retry until the shard is closed.
+    private static class ExpungeDeletes extends RetryableAction<Void> {
+        private final ReshardIndexService reshardIndexService;
+        private final IndexShard shard;
+        private final AtomicBoolean cancelled;
+
+        ExpungeDeletes(
+            ClusterService clusterService,
+            ReshardIndexService reshardIndexService,
+            IndexShard shard,
+            AtomicBoolean cancelled,
+            ActionListener<Void> listener
+        ) {
+            super(
+                logger,
+                clusterService.threadPool(),
+                // this logic is not time-sensitive, retry delays do not need to be tight
+                TimeValue.timeValueSeconds(5), // initialDelay
+                TimeValue.timeValueSeconds(30), // maxDelayBound
+                TimeValue.MAX_VALUE, // timeoutValue
+                listener,
+                clusterService.threadPool().generic()
+            );
+            this.reshardIndexService = reshardIndexService;
+            this.shard = shard;
+            this.cancelled = cancelled;
+        }
+
+        @Override
+        public void tryAction(ActionListener<Void> listener) {
+            if (cancelled.get()) {
+                listener.onFailure(new CancellationException());
+                return;
+            }
+            reshardIndexService.expungeDeletedDocuments(shard, listener);
         }
 
         @Override

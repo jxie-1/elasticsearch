@@ -1083,6 +1083,9 @@ public class SplitSourceService {
                     deleteUnownedData();
                 }
                 case State.CleanupComplete ignored -> {
+                    expungeDeletedDocuments();
+                }
+                case State.DeletedDocumentsExpunged ignored -> {
                     changeStateToDone();
                 }
                 case State.Done ignored -> {
@@ -1147,13 +1150,22 @@ public class SplitSourceService {
                 put(State.TargetShardsDone.class, Set.of(State.MonitoringTargetShards.class));
                 put(State.ReadyForCleanup.class, Set.of(State.TargetShardsDone.class));
                 put(State.CleanupComplete.class, Set.of(State.ReadyForCleanup.class));
-                put(State.Done.class, Set.of(State.CleanupComplete.class));
-                put(State.Failed.class, Set.of(State.TargetShardsDone.class, State.ReadyForCleanup.class, State.CleanupComplete.class));
+                put(State.DeletedDocumentsExpunged.class, Set.of(State.CleanupComplete.class));
+                put(State.Done.class, Set.of(State.DeletedDocumentsExpunged.class));
+                put(
+                    State.Failed.class,
+                    Set.of(
+                        State.TargetShardsDone.class,
+                        State.ReadyForCleanup.class,
+                        State.CleanupComplete.class,
+                        State.DeletedDocumentsExpunged.class
+                    )
+                );
             }
         };
 
         sealed interface State permits State.MonitoringTargetShards, State.TargetShardsDone, State.ReadyForCleanup, State.CleanupComplete,
-            State.Done, State.Failed {
+            State.DeletedDocumentsExpunged, State.Done, State.Failed {
             record MonitoringTargetShards() implements State {}
 
             record TargetShardsDone() implements State {}
@@ -1161,6 +1173,9 @@ public class SplitSourceService {
             record ReadyForCleanup() implements State {}
 
             record CleanupComplete() implements State {}
+
+            // Segments that still held the deleted unowned documents were rewritten, so the documents no longer take up space.
+            record DeletedDocumentsExpunged() implements State {}
 
             record Done() implements State {}
 
@@ -1368,6 +1383,15 @@ public class SplitSourceService {
             // same id must not be touched.
             try {
                 reshardIndexService.deleteUnownedDocuments(indexShard, new StateAdvancingListener<>(new State.CleanupComplete()));
+            } catch (Exception e) {
+                // This runs in a task whose exceptions nobody sees, which would leave the state machine stuck silently
+                advance(new State.Failed(e));
+            }
+        }
+
+        private void expungeDeletedDocuments() {
+            try {
+                reshardIndexService.expungeDeletedDocuments(indexShard, new StateAdvancingListener<>(new State.DeletedDocumentsExpunged()));
             } catch (Exception e) {
                 // This runs in a task whose exceptions nobody sees, which would leave the state machine stuck silently
                 advance(new State.Failed(e));
