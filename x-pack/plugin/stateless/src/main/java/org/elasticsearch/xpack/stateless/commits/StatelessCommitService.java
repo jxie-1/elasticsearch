@@ -1574,8 +1574,8 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
         // request from search nodes. A VBCC is removed from this list once it is uploaded.
         // 3. latestUploadedBcc - This field tracks highest generation BCC ever uploaded. It is updated with the VBCC that just gets
         // uploaded which is then removed from pendingUploadBccGenerations.
-        // 4. recentlyUploadedVbccs - After a VBCC is uploaded and removed from pendingUploadBccGenerations, it is placed here for
-        // chunk-fetch lookup. The put and the isClosed() check are both inside the same synchronized block as closeAndGetListeners(),
+        // 4. recentlyUploadedVbccs - After a VBCC is uploaded it is placed here (before it is removed from pendingUploadBccGenerations)
+        // for chunk-fetch lookup. The put and the isClosed() check are both inside the same synchronized block as closeAndGetListeners(),
         // so close() either drains the VBCC from this map or handleUploadedBcc closes it directly; there is no gap. A once-guarded
         // cleanup is scheduled in afterCopies; when it fires (response, timeout, or close()), it atomically removes and closes the VBCC.
         // This ensures search nodes can still fetch VBCC chunks from the indexing node during the notification window. See
@@ -2486,16 +2486,21 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                     // the same lock closeAndGetListeners() uses to set state=CLOSED. Therefore close() will either see the VBCC
                     // in recentlyUploadedVbccs (and drain it) or this branch will see isClosed()=true (and close it directly);
                     // there is no gap where the VBCC escapes both. The cleanup/timeout are scheduled later in afterCopies.
-                    var removed = pendingUploadBccGenerations.remove(newBccGeneration);
-                    assert removed != null : newBccGeneration + "not found";
-                    var vbcc = removed.commit();
+                    // The VBCC is added to recentlyUploadedVbccs before it is removed from pendingUploadBccGenerations. Lookups in
+                    // getVirtualBatchedCompoundCommit are lock-free and check the maps in the opposite order, so this guarantees they
+                    // always find it in at least one of them, instead of concluding that it was uploaded a while ago.
+                    final var pendingUpload = pendingUploadBccGenerations.get(newBccGeneration);
+                    assert pendingUpload != null : newBccGeneration + "not found";
+                    final var vbcc = pendingUpload.commit();
                     if (isClosed()) {
                         // Shard was closed while the upload was in-flight. close() already drained recentlyUploadedVbccs
                         // (it was empty at that point). Close the VBCC directly rather than adding it after the drain.
+                        pendingUploadBccGenerations.remove(newBccGeneration);
                         IOUtils.closeWhileHandlingException(vbcc);
                         return;
                     }
                     recentlyUploadedVbccs.put(newBccGeneration, vbcc);
+                    pendingUploadBccGenerations.remove(newBccGeneration);
 
                     var nextPendingUploadVbcc = pendingUploadBccGenerations.get(newBccGeneration + 1);
                     if (nextPendingUploadVbcc != null) {
