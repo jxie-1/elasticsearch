@@ -1103,19 +1103,64 @@ public class IndexEngine extends InternalEngine {
         IOException {
         forceMergesInProgress.incrementAndGet();
         try (Releasable ignored = forceMergesInProgress::decrementAndGet) {
-            int before = getLastCommittedSegmentInfos().size();
+            var infoBefore = getLastCommittedSegmentInfos();
+            int before = infoBefore.size();
+            long deletedBefore = deletedDocs(infoBefore);
             super.forceMerge(flush, maxNumSegments, onlyExpungeDeletes, forceMergeUUID);
             if (flush) {
                 var info = getLastCommittedSegmentInfos();
                 int after = info.size();
                 boolean merged = Objects.equals(info.getUserData().get(FORCE_MERGE_UUID_KEY), forceMergeUUID);
-                logger.info("Completed force merge for shard {}. forceMergeSet={}, segment count {} -> {}", shardId, merged, before, after);
+                logger.info(
+                    "Completed force merge for shard {}. forceMergeSet={}, segment count {} -> {}, deleted docs {} -> {}",
+                    shardId,
+                    merged,
+                    before,
+                    after,
+                    deletedBefore,
+                    deletedDocs(info)
+                );
+                if (onlyExpungeDeletes) {
+                    warnIfDeletesRemain(info);
+                }
             } else {
                 logger.info("Completed force merge for shard {} without flushing", shardId);
             }
         } catch (EngineException | IOException e) {
             logger.warn(() -> Strings.format("Force merge failed for shard %s", shardId), e);
             throw e;
+        }
+    }
+
+    private static long deletedDocs(SegmentInfos infos) {
+        long deleted = 0;
+        for (SegmentCommitInfo segment : infos) {
+            deleted += segment.getDelCount();
+        }
+        return deleted;
+    }
+
+    private void warnIfDeletesRemain(SegmentInfos infos) throws IOException {
+        int remaining = 0;
+        var details = new StringBuilder();
+        for (SegmentCommitInfo segment : infos) {
+            if (segment.getDelCount() > 0) {
+                // list only the first few segments to keep the message short
+                if (remaining++ < 10) {
+                    details.append(
+                        Strings.format(
+                            " %s[docs=%d, deleted=%d, bytes=%d]",
+                            segment.info.name,
+                            segment.info.maxDoc() - segment.getDelCount(),
+                            segment.getDelCount(),
+                            segment.sizeInBytes()
+                        )
+                    );
+                }
+            }
+        }
+        if (remaining > 0) {
+            logger.warn("Expunging deletes left {} segments with deleted docs in shard {}:{}", remaining, shardId, details);
         }
     }
 

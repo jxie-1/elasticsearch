@@ -7,8 +7,10 @@
 
 package org.elasticsearch.xpack.stateless.engine;
 
+import org.apache.logging.log4j.Level;
 import org.apache.lucene.document.KnnFloatVectorField;
 import org.apache.lucene.index.MergePolicy;
+import org.apache.lucene.index.MergeTrigger;
 import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.index.SegmentCommitInfo;
 import org.apache.lucene.index.SegmentInfos;
@@ -59,6 +61,7 @@ import org.elasticsearch.plugins.internal.XContentMeteringParserDecorator;
 import org.elasticsearch.sourcebatch.MappedColumns;
 import org.elasticsearch.sourcebatch.SourceBatch;
 import org.elasticsearch.telemetry.TelemetryProvider;
+import org.elasticsearch.test.MockLog;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.BytesRefRecycler;
 import org.elasticsearch.xcontent.XContentParser;
@@ -1165,6 +1168,122 @@ public class IndexEngineTests extends AbstractEngineTestCase {
             assertThat(secondUuid, not(equalTo(firstUuid)));
             assertThat(engine.getLastCommittedSegmentInfos().getUserData().get(Engine.FORCE_MERGE_UUID_KEY), equalTo(secondUuid));
         }
+    }
+
+    public void testExpungeDeletesLogsDeletedDocsAndDoesNotWarnWhenAllAreMerged() throws Exception {
+        try (var engine = newIndexEngine(indexConfig(twoShardSettings(), Settings.EMPTY, () -> 1L, expungeOnlyMergePolicy()))) {
+            indexSegmentsWithUnownedDeletes(engine, 4);
+
+            try (var mockLog = MockLog.capture(Engine.class)) {
+                mockLog.addExpectation(
+                    new MockLog.PatternSeenEventExpectation(
+                        "deleted docs are reported",
+                        Engine.class.getCanonicalName(),
+                        Level.INFO,
+                        "Completed force merge for shard .*, deleted docs [1-9][0-9]* -> 0"
+                    )
+                );
+                mockLog.addExpectation(
+                    new MockLog.UnseenEventExpectation("no warning", Engine.class.getCanonicalName(), Level.WARN, "Expunging deletes left*")
+                );
+                engine.forceMerge(true, -1, true, UUIDs.randomBase64UUID());
+                mockLog.assertAllExpectationsMatched();
+            }
+        }
+    }
+
+    public void testExpungeDeletesWarnsWithAtMostTenSegmentsWhenDeletesRemain() throws Exception {
+        try (var engine = newIndexEngine(indexConfig(twoShardSettings(), Settings.EMPTY, () -> 1L, NoMergePolicy.INSTANCE))) {
+            indexSegmentsWithUnownedDeletes(engine, 12);
+
+            try (var mockLog = MockLog.capture(Engine.class)) {
+                mockLog.addExpectation(
+                    new MockLog.PatternSeenEventExpectation(
+                        "nothing was merged",
+                        Engine.class.getCanonicalName(),
+                        Level.INFO,
+                        "Completed force merge for shard .*, segment count \\d+ -> \\d+, deleted docs ([1-9][0-9]*) -> \\1"
+                    )
+                );
+                mockLog.addExpectation(
+                    new MockLog.PatternSeenEventExpectation(
+                        "warning lists ten of twelve segments",
+                        Engine.class.getCanonicalName(),
+                        Level.WARN,
+                        "Expunging deletes left 12 segments with deleted docs in shard .*:( \\S+\\[docs=\\d+, deleted=[1-9]\\d*, bytes=\\d+\\]){10}"
+                    )
+                );
+                engine.forceMerge(true, -1, true, UUIDs.randomBase64UUID());
+                mockLog.assertAllExpectationsMatched();
+            }
+        }
+    }
+
+    public void testForceMergeThatDoesNotExpungeDeletesDoesNotWarn() throws Exception {
+        try (var engine = newIndexEngine(indexConfig(twoShardSettings(), Settings.EMPTY, () -> 1L, NoMergePolicy.INSTANCE))) {
+            indexSegmentsWithUnownedDeletes(engine, 3);
+
+            try (var mockLog = MockLog.capture(Engine.class)) {
+                mockLog.addExpectation(
+                    new MockLog.UnseenEventExpectation("no warning", Engine.class.getCanonicalName(), Level.WARN, "Expunging deletes left*")
+                );
+                engine.forceMerge(true, 1, false, UUIDs.randomBase64UUID());
+                mockLog.assertAllExpectationsMatched();
+            }
+        }
+    }
+
+    public void testExpungeDeletesWithoutDeletesDoesNotWarn() throws Exception {
+        try (var engine = newIndexEngine(indexConfig(twoShardSettings(), Settings.EMPTY, () -> 1L, expungeOnlyMergePolicy()))) {
+            engine.index(randomDoc("doc-1"));
+            engine.flush(true, true);
+
+            try (var mockLog = MockLog.capture(Engine.class)) {
+                mockLog.addExpectation(
+                    new MockLog.PatternSeenEventExpectation(
+                        "no deleted docs",
+                        Engine.class.getCanonicalName(),
+                        Level.INFO,
+                        "Completed force merge for shard .*, deleted docs 0 -> 0"
+                    )
+                );
+                mockLog.addExpectation(
+                    new MockLog.UnseenEventExpectation("no warning", Engine.class.getCanonicalName(), Level.WARN, "Expunging deletes left*")
+                );
+                engine.forceMerge(true, -1, true, UUIDs.randomBase64UUID());
+                mockLog.assertAllExpectationsMatched();
+            }
+        }
+    }
+
+    /**
+     * A tiered policy that only merges when asked to expunge deletes. Its regular merges would otherwise start right after the deletes
+     * are flushed, hold the same segments, and make the merge of the expunge be dropped.
+     */
+    private static MergePolicy expungeOnlyMergePolicy() {
+        return new TieredMergePolicy() {
+            @Override
+            public MergeSpecification findMerges(MergeTrigger mergeTrigger, SegmentInfos infos, MergeContext mergeContext) {
+                return null;
+            }
+        };
+    }
+
+    private static Settings twoShardSettings() {
+        return Settings.builder().put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 2).put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0).build();
+    }
+
+    /** Creates {@code segments} flushed segments of 20 documents each, then deletes the documents that shard 0 does not own. */
+    private void indexSegmentsWithUnownedDeletes(IndexEngine engine, int segments) throws Exception {
+        for (int segment = 0; segment < segments; segment++) {
+            for (int doc = 0; doc < 20; doc++) {
+                engine.index(randomDoc(segment + "-" + doc));
+            }
+            engine.flush(true, true);
+        }
+        IndexMetadata metadata = engine.config().getIndexSettings().getIndexMetadata();
+        engine.deleteUnownedDocuments(new ShardSplittingQuery(metadata, 0, false));
+        engine.flush(true, true);
     }
 
     /**
